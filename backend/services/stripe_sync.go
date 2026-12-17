@@ -159,63 +159,87 @@ func syncSubscriptions(db *sql.DB, cfg config.Config) {
 	}
 	defer rows.Close()
 
+	type userRecord struct {
+		userID     string
+		customerID string
+		isActiveDB bool
+		planTypeDB string
+	}
+
+	var users []userRecord
+	customers := make(map[string]struct{})
 	for rows.Next() {
-		var (
-			userID     string
-			customerID string
-			isActiveDB bool
-			planTypeDB string
-		)
-		if err := rows.Scan(&userID, &customerID, &isActiveDB, &planTypeDB); err != nil {
+		var u userRecord
+		if err := rows.Scan(&u.userID, &u.customerID, &u.isActiveDB, &u.planTypeDB); err != nil {
 			log.Printf("[StripeSync] Scan error: %v", err)
 			continue
 		}
+		users = append(users, u)
+		customers[u.customerID] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("[StripeSync] DB rows error: %v", err)
+		return
+	}
 
-		// List all subscriptions for this customer from Stripe
-		params := &stripe.SubscriptionListParams{
-			Customer: stripe.String(customerID),
-			Status:   stripe.String("active"), // Note: this only gets active subs. We might want to get all to find trialing or past_due.
+	// Fetch active subscriptions once instead of issuing one Stripe API call per customer.
+	type stripeRecord struct {
+		active   bool
+		planType string
+	}
+	byCustomer := make(map[string]stripeRecord, len(customers))
+	params := &stripe.SubscriptionListParams{
+		Status: stripe.String("active"),
+	}
+	params.AddExpand("data.default_payment_method")
+
+	iter := subscription.List(params)
+	for iter.Next() {
+		sub := iter.Subscription()
+		if sub.Customer == nil {
+			continue
 		}
-		// Actually let's just get the latest one by not filtering on status, or filtering on active/trialing/past_due
-		params.AddExpand("data.default_payment_method")
-
-		iter := subscription.List(params)
-
-		hasActiveStripe := false
-		var activePlanType string = "free"
-
-		for iter.Next() {
-			sub := iter.Subscription()
-			if sub.Status == stripe.SubscriptionStatusActive || sub.Status == stripe.SubscriptionStatusTrialing {
-				// We found an active sub
-				hasActiveStripe = true
-
-				planType := sub.Metadata["plan_type"]
-				if planType != "" {
-					activePlanType = planType
-				} else {
-					activePlanType = "pro" // fallback
-				}
-				break // just take the first active one we find
-			}
+		customerID := sub.Customer.ID
+		if _, ok := customers[customerID]; !ok {
+			continue
 		}
-
-		if iter.Err() != nil {
-			log.Printf("[StripeSync] Stripe API error for customer %s: %v", customerID, iter.Err())
+		if _, seen := byCustomer[customerID]; seen {
+			continue
+		}
+		if sub.Status != stripe.SubscriptionStatusActive && sub.Status != stripe.SubscriptionStatusTrialing {
 			continue
 		}
 
+		planType := sub.Metadata["plan_type"]
+		if planType == "" {
+			planType = "pro" // fallback
+		}
+		byCustomer[customerID] = stripeRecord{active: true, planType: planType}
+	}
+	if iter.Err() != nil {
+		log.Printf("[StripeSync] Stripe API error while listing subscriptions: %v", iter.Err())
+		return
+	}
+
+	for _, u := range users {
+		record := byCustomer[u.customerID]
+		hasActiveStripe := record.active
+		activePlanType := "free"
+		if hasActiveStripe {
+			activePlanType = record.planType
+		}
+
 		// Reconciliation logic
-		if isActiveDB != hasActiveStripe || planTypeDB != activePlanType {
+		if u.isActiveDB != hasActiveStripe || u.planTypeDB != activePlanType {
 			log.Printf("[StripeSync] Mismatch found for user %s: DB(active=%t, plan=%s) vs Stripe(active=%t, plan=%s). Correcting DB...",
-				userID, isActiveDB, planTypeDB, hasActiveStripe, activePlanType)
+				u.userID, u.isActiveDB, u.planTypeDB, hasActiveStripe, activePlanType)
 
 			_, err := db.Exec(
 				"UPDATE users SET subscription_active = $1, plan_type = $2 WHERE id = $3",
-				hasActiveStripe, activePlanType, userID,
+				hasActiveStripe, activePlanType, u.userID,
 			)
 			if err != nil {
-				log.Printf("[StripeSync] Failed to correct DB for user %s: %v", userID, err)
+				log.Printf("[StripeSync] Failed to correct DB for user %s: %v", u.userID, err)
 			}
 		}
 	}
