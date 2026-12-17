@@ -191,7 +191,6 @@ func syncSubscriptions(db *sql.DB, cfg config.Config) {
 	params := &stripe.SubscriptionListParams{
 		Status: stripe.String("active"),
 	}
-	params.AddExpand("data.default_payment_method")
 
 	iter := subscription.List(params)
 	for iter.Next() {
