@@ -9,6 +9,7 @@ pipeline {
 
         // Cloudflare auth (bound in environment credentials)
         CLOUDFLARE_API_TOKEN = credentials('cloudflare-api-token')
+        CLOUDFLARE_ACCOUNT_ID = credentials('cloudflare-account-id')
 
         // App Secrets bound in environment credentials
         DATABASE_URL = credentials('database-url-competitor-tracker')
