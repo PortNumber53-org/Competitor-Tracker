@@ -55,10 +55,11 @@ pipeline {
                 // Ensure target directories exist on the server
                 sh "ssh -o StrictHostKeyChecking=no ${DEPLOY_HOST} 'mkdir -p ${DEPLOY_DIR_BIN} ${DEPLOY_DIR_LOGS}'"
 
-                // Secure copy the newly built binary and systemd service file to grimlock@web1
-                sh "scp -o StrictHostKeyChecking=no backend/bin/api ${DEPLOY_HOST}:${DEPLOY_DIR_BIN}/api"
-                sh "scp -o StrictHostKeyChecking=no backend/api-competitor-tracker.service ${DEPLOY_HOST}:${DEPLOY_DIR_BIN}/api-competitor-tracker.service"
-                
+                // Stage new files under temporary names. The running service keeps
+                // the old binary open, so overwriting it in place fails.
+                sh "scp -o StrictHostKeyChecking=no backend/bin/api ${DEPLOY_HOST}:${DEPLOY_DIR_BIN}/api.new"
+                sh "scp -o StrictHostKeyChecking=no backend/api-competitor-tracker.service ${DEPLOY_HOST}:${DEPLOY_DIR_BIN}/api-competitor-tracker.service.new"
+
                 // Generate config.ini securely using Jenkins variables
                 sh '''cat <<EOF > backend/config.ini
 PORT=20911
@@ -77,17 +78,23 @@ CONFIG_PATH=/etc/api-competitor-tracker.truvis.co/config.ini
 EOF'''
 
                 // Copy over the generated real configuration
-                sh "scp -o StrictHostKeyChecking=no backend/config.ini ${DEPLOY_HOST}:${DEPLOY_DIR_BIN}/config.ini"
+                sh "scp -o StrictHostKeyChecking=no backend/config.ini ${DEPLOY_HOST}:${DEPLOY_DIR_BIN}/config.ini.new"
 
-                // Copy the systemd unit and template config to their paths using sudo, set permissions, and restart
+                // Install files atomically and restart the service
                 sh """ssh -o StrictHostKeyChecking=no ${DEPLOY_HOST} '
-                    sudo mkdir -p /etc/api-competitor-tracker.truvis.co &&
-                    sudo cp ${DEPLOY_DIR_BIN}/config.ini /etc/api-competitor-tracker.truvis.co/config.ini &&
-                    sudo rm ${DEPLOY_DIR_BIN}/config.ini &&
-                    sudo cp ${DEPLOY_DIR_BIN}/api-competitor-tracker.service /etc/systemd/system/api-competitor-tracker.service &&
-                    sudo chmod 644 /etc/systemd/system/api-competitor-tracker.service &&
-                    sudo systemctl daemon-reload &&
-                    sudo systemctl enable api-competitor-tracker.service &&
+                    set -e
+                    sudo systemctl stop api-competitor-tracker.service || true
+                    sudo mv ${DEPLOY_DIR_BIN}/api.new ${DEPLOY_DIR_BIN}/api
+                    sudo chown grimlock:grimlock ${DEPLOY_DIR_BIN}/api
+                    sudo chmod 0755 ${DEPLOY_DIR_BIN}/api
+                    sudo mkdir -p /etc/api-competitor-tracker.truvis.co
+                    sudo mv ${DEPLOY_DIR_BIN}/config.ini.new /etc/api-competitor-tracker.truvis.co/config.ini
+                    sudo chown grimlock:grimlock /etc/api-competitor-tracker.truvis.co/config.ini
+                    sudo chmod 0600 /etc/api-competitor-tracker.truvis.co/config.ini
+                    sudo mv ${DEPLOY_DIR_BIN}/api-competitor-tracker.service.new /etc/systemd/system/api-competitor-tracker.service
+                    sudo chmod 644 /etc/systemd/system/api-competitor-tracker.service
+                    sudo systemctl daemon-reload
+                    sudo systemctl enable api-competitor-tracker.service
                     sudo systemctl restart api-competitor-tracker.service
                 '"""
             }
